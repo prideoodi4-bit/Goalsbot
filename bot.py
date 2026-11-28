@@ -2,7 +2,10 @@ import json
 import os
 import re
 import time
+from urllib.parse import urlsplit
 from pathlib import Path
+from contextlib import ExitStack
+from tempfile import TemporaryFile
 
 import requests
 from bs4 import BeautifulSoup
@@ -46,49 +49,145 @@ def bind():
         save()
 
 
-def preview(before=None):
-    resp = requests.get("https://t.me/s/GooalX", params={"before": before},
-                        timeout=25)
+def public_media(url):
+    host = urlsplit(url).hostname or ""
+    return url if url.startswith("https://") and (
+        host == "t.me" or host.endswith((".telesco.pe", ".telegram-cdn.org", ".t.me"))
+    ) else None
+
+
+def media_items(node):
+    items = []
+    for element in node.select("video, .tgme_widget_message_photo_wrap"):
+        if element.name == "video":
+            source = element.select_one("source[src]")
+            url = element.get("src") or (source.get("src") if source else "")
+            kind = "video"
+        else:
+            match = re.search(r"""url\(\s*['"]?([^)'"]+)""", element.get("style", ""))
+            url = match[1] if match else ""
+            kind = "photo"
+        if url and public_media(url) and (kind, url) not in items:
+            items.append((kind, url))
+    return items
+
+
+def preview():
+    resp = requests.get("https://t.me/s/GooalX", timeout=25)
     resp.raise_for_status()
     posts = {}
     for node in BeautifulSoup(resp.text, "html.parser").select("[data-post]"):
         match = re.fullmatch(r"GooalX/(\d+)", node["data-post"], re.I)
-        if match:
-            post = int(match[1])
-            ids = {post}
-            for item in node.select(".tgme_widget_message_grouped_layer[href]"):
-                media = re.search(r"/GooalX/(\d+)(?:[?#]|$)", item["href"], re.I)
-                if media:
-                    ids.add(int(media[1]))
-            posts[post] = sorted(ids)
+        if not match:
+            continue
+        text_node = node.select_one(".tgme_widget_message_text")
+        if text_node:
+            for br in text_node.select("br"):
+                br.replace_with("\n")
+        caption = text_node.get_text().strip() if text_node else ""
+        posts[int(match[1])] = caption, media_items(node)
     if not posts:
         raise ValueError("Public preview has no readable posts")
     return posts
 
 
+def send_media(method, target, media):
+    def parameters(parts):
+        if method == "sendMediaGroup":
+            return dict(target, media=parts)
+        part = parts[0]
+        return dict(target, **{part["type"]: part["media"]}, caption=part["caption"])
+
+    try:
+        return api(method, **parameters(media))
+    except ValueError as exc:
+        if not any(term in str(exc).lower() for term in (
+                "http url", "http content", "file identifier", "wrong type", "webpage", "failed to get")):
+            raise
+    # Some public CDN links work on Railway but Telegram cannot fetch them by URL.
+    with ExitStack() as stack:
+        files = {}
+        parts = []
+        for index, part in enumerate(media):
+            key = f"file{index}"
+            kind = part["type"]
+            stream = stack.enter_context(TemporaryFile())
+            with requests.get(part["media"], stream=True, timeout=45) as download:
+                download.raise_for_status()
+                for chunk in download.iter_content(262144):
+                    stream.write(chunk)
+                    if stream.tell() > 50_000_000:
+                        raise ValueError("Media exceeds upload limit")
+            stream.seek(0)
+            ext, mime = ("mp4", "video/mp4") if kind == "video" else ("jpg", "image/jpeg")
+            files[key] = (f"{key}.{ext}", stream, mime)
+            parts.append(dict(part, media=f"attach://{key}"))
+        params = parameters(parts)
+        if "media" in params:
+            params["media"] = json.dumps(params["media"])
+        response = requests.post(f"https://api.telegram.org/bot{token}/{method}",
+                                 data=params, files=files, timeout=120).json()
+        if not response.get("ok"):
+            raise ValueError(response.get("description", "Upload failed"))
+        return response["result"]
+
+
+def publish(post, caption, items):
+    target = state["target"]
+    link = f"https://t.me/GooalX/{post}"
+    # A link preserves access to attachments that the public preview omits.
+    if not items:
+        text = caption + "\n" + link if caption else link
+        result = api("sendMessage", **target, text=text)
+        return result["message_id"], "text"
+    media = [{"type": kind, "media": url} for kind, url in items]
+    # Telegram limits media captions to 1024 characters.
+    media[0]["caption"] = caption if len(caption) <= 1024 else caption[:990] + "…\n" + link
+    if len(media) > 1:
+        result = send_media("sendMediaGroup", target, media)
+        return result[0]["message_id"], "caption"
+    kind, url = items[0]
+    result = send_media("send" + kind.title(), target, media)
+    return result["message_id"], "caption"
+
+
 def relay():
     posts = preview()
-    cursor = state.get("cursor")
-    if cursor is None:
-        state["cursor"] = max(posts)
+    copies = state.setdefault("copies", {})
+    if not state.get("preview_started"):
+        state.update(cursor=max(posts), preview_started=True)
         save()
-        return
-    while min(posts) > cursor + 1:
-        earlier = preview(min(posts))
-        if min(earlier) >= min(posts):
-            break
-        posts.update(earlier)
-    for post in sorted(key for key in posts if key > cursor):
-        result = api("copyMessages", **state["target"], from_chat_id="@GooalX",
-                     message_ids=posts[post])
-        if len(result) != len(posts[post]):
-            print("Telegram skipped unavailable media in post", post, flush=True)
-        state["cursor"] = post
-        save()
+    for post, (caption, items) in sorted(posts.items()):
+        key = str(post)
+        if post > state["cursor"]:
+            mid, kind = publish(post, caption, items)
+            copies[key] = [state["target"]["chat_id"], mid, kind, caption]
+            state["cursor"] = post
+            save()
+        elif key in copies and copies[key][3] != caption:
+            chat, mid, kind, old = copies[key]
+            link = f"https://t.me/GooalX/{post}"
+            try:
+                if kind == "text":
+                    api("editMessageText", chat_id=chat, message_id=mid,
+                        text=(caption + "\n" + link).strip())
+                else:
+                    api("editMessageCaption", chat_id=chat, message_id=mid,
+                        caption=caption if len(caption) <= 1024 else caption[:990] + "…\n" + link)
+            except ValueError as exc:
+                if "message is not modified" not in str(exc):
+                    print("Edit failed for", post, str(exc), flush=True)
+                    continue
+            copies[key][3] = caption
+            save()
+    for key in set(copies) - {str(post) for post in posts}:
+        del copies[key]
+    save()
 
 
 if __name__ == "__main__":
     username = api("getMe")["username"].lower()
+    state["preview_started"] = False
     while True:
         try:
             bind()
