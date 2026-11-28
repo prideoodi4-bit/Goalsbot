@@ -132,17 +132,14 @@ def send_media(method, target, media):
         return response["result"]
 
 
-def publish(post, caption, items):
+def publish(caption, items):
     target = state["target"]
-    link = f"https://t.me/GooalX/{post}"
-    # A link preserves access to attachments that the public preview omits.
     if not items:
-        text = caption + "\n" + link if caption else link
-        result = api("sendMessage", **target, text=text)
+        result = api("sendMessage", **target, text=caption)
         return result["message_id"], "text"
     media = [{"type": kind, "media": url} for kind, url in items]
     # Telegram limits media captions to 1024 characters.
-    media[0]["caption"] = caption if len(caption) <= 1024 else caption[:990] + "…\n" + link
+    media[0]["caption"] = caption if len(caption) <= 1024 else caption[:1023] + "…"
     if len(media) > 1:
         result = send_media("sendMediaGroup", target, media)
         return result[0]["message_id"], "caption"
@@ -160,20 +157,25 @@ def relay():
     for post, (caption, items) in sorted(posts.items()):
         key = str(post)
         if post > state["cursor"]:
-            mid, kind = publish(post, caption, items)
+            if not caption and not items:
+                state["cursor"] = post
+                save()
+                continue
+            mid, kind = publish(caption, items)
             copies[key] = [state["target"]["chat_id"], mid, kind, caption]
             state["cursor"] = post
             save()
         elif key in copies and copies[key][3] != caption:
             chat, mid, kind, old = copies[key]
-            link = f"https://t.me/GooalX/{post}"
+            if kind == "text" and not caption:
+                continue
             try:
                 if kind == "text":
                     api("editMessageText", chat_id=chat, message_id=mid,
-                        text=(caption + "\n" + link).strip())
+                        text=caption)
                 else:
                     api("editMessageCaption", chat_id=chat, message_id=mid,
-                        caption=caption if len(caption) <= 1024 else caption[:990] + "…\n" + link)
+                        caption=caption if len(caption) <= 1024 else caption[:1023] + "…")
             except ValueError as exc:
                 if "message is not modified" not in str(exc):
                     print("Edit failed for", post, str(exc), flush=True)
