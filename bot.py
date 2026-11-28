@@ -4,6 +4,7 @@ import re
 import time
 from urllib.parse import urlsplit
 from pathlib import Path
+from collections import deque
 from contextlib import ExitStack
 from tempfile import TemporaryFile
 
@@ -22,6 +23,26 @@ def save():
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
     tmp.replace(path)
+
+
+# Both individual posts and album members count toward the group's send budget.
+recent_sends = {}
+
+
+def pace_group(chat_id, count):
+    history = recent_sends.setdefault(chat_id, deque())
+    while True:
+        now = time.monotonic()
+        while history and now - history[0] >= 60.1:
+            history.popleft()
+        delay = history[-1] + 1.1 - now if history else 0
+        extra = len(history) + count - 20
+        if extra > 0:
+            delay = max(delay, history[extra - 1] + 60.1 - now)
+        if delay <= 0:
+            history.extend([now] * count)
+            return
+        time.sleep(delay)
 
 
 def api(method, **params):
@@ -74,6 +95,9 @@ def media_items(node):
 
 def preview():
     resp = requests.get("https://t.me/s/GooalX", timeout=25)
+    if resp.status_code == 429:
+        wait = resp.headers.get("Retry-After", "")
+        time.sleep(int(wait) if wait.isdigit() else 60)
     resp.raise_for_status()
     posts = {}
     for node in BeautifulSoup(resp.text, "html.parser").select("[data-post]"):
@@ -137,6 +161,7 @@ def send_media(method, target, media):
         response = requests.post(f"https://api.telegram.org/bot{token}/{method}",
                                  data=params, files=files, timeout=120).json()
         if not response.get("ok"):
+            time.sleep(response.get("parameters", {}).get("retry_after", 0))
             raise ValueError(response.get("description", "Upload failed"))
         return response["result"]
 
@@ -179,6 +204,7 @@ def relay():
                     "message_id": parents[parent_id],
                     "allow_sending_without_reply": True,
                 }
+            pace_group(target["chat_id"], max(1, len(items)))
             mid, kind = publish(caption, items, delivery)
             parents[key] = mid
             copies[key] = [state["target"]["chat_id"], mid, kind, caption]
@@ -218,4 +244,4 @@ if __name__ == "__main__":
             print("Network error; retrying.", flush=True)
         except ValueError as err:
             print(str(err), flush=True)
-        time.sleep(15)
+        time.sleep(5)
