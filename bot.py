@@ -80,12 +80,19 @@ def preview():
         match = re.fullmatch(r"GooalX/(\d+)", node["data-post"], re.I)
         if not match:
             continue
+        parent_id = None
+        for quote in node.select(".tgme_widget_message_reply"):
+            href = quote.get("href", "")
+            parent = re.fullmatch(r"(?:https?://(?:t\.me|telegram\.me))?/(?:s/)?GooalX/(\d+)/?(?:[?#].*)?", href, re.I)
+            if parent:
+                parent_id = parent[1]
+            quote.decompose()
         text_node = node.select_one(".tgme_widget_message_text")
         if text_node:
             for br in text_node.select("br"):
                 br.replace_with("\n")
         caption = text_node.get_text().strip() if text_node else ""
-        posts[int(match[1])] = caption, media_items(node)
+        posts[int(match[1])] = caption, media_items(node), parent_id
     if not posts:
         raise ValueError("Public preview has no readable posts")
     return posts
@@ -123,6 +130,8 @@ def send_media(method, target, media):
             files[key] = (f"{key}.{ext}", stream, mime)
             parts.append(dict(part, media=f"attach://{key}"))
         params = parameters(parts)
+        if "reply_parameters" in params:
+            params["reply_parameters"] = json.dumps(params["reply_parameters"])
         if "media" in params:
             params["media"] = json.dumps(params["media"])
         response = requests.post(f"https://api.telegram.org/bot{token}/{method}",
@@ -132,8 +141,7 @@ def send_media(method, target, media):
         return response["result"]
 
 
-def publish(caption, items):
-    target = state["target"]
+def publish(caption, items, target):
     if not items:
         result = api("sendMessage", **target, text=caption)
         return result["message_id"], "text"
@@ -154,14 +162,25 @@ def relay():
     if not state.get("preview_started"):
         state.update(cursor=max(posts), preview_started=True)
         save()
-    for post, (caption, items) in sorted(posts.items()):
+    target = state["target"]
+    destination = f"{target['chat_id']}/{target['message_thread_id']}"
+    # Keep parent IDs after posts leave the preview, separately for each topic.
+    parents = state.setdefault("reply_index", {}).setdefault(destination, {})
+    for post, (caption, items, parent_id) in sorted(posts.items()):
         key = str(post)
         if post > state["cursor"]:
             if not caption and not items:
                 state["cursor"] = post
                 save()
                 continue
-            mid, kind = publish(caption, items)
+            delivery = target.copy()
+            if parent_id in parents:
+                delivery["reply_parameters"] = {
+                    "message_id": parents[parent_id],
+                    "allow_sending_without_reply": True,
+                }
+            mid, kind = publish(caption, items, delivery)
+            parents[key] = mid
             copies[key] = [state["target"]["chat_id"], mid, kind, caption]
             state["cursor"] = post
             save()
