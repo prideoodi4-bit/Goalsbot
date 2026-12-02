@@ -2,6 +2,9 @@ import json
 import os
 import re
 import time
+from datetime import datetime
+from queue import Queue, Empty
+from threading import Thread
 from urllib.parse import urlsplit
 from pathlib import Path
 from collections import deque
@@ -9,7 +12,7 @@ from contextlib import ExitStack
 from tempfile import TemporaryFile
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Comment
 
 token = os.environ["BOT_TOKEN"]
 owner = int(os.environ["OWNER_ID"])
@@ -93,8 +96,67 @@ def media_items(node):
     return items
 
 
-def preview():
-    resp = requests.get("https://t.me/s/GooalX", timeout=25)
+def utf16_size(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def read_caption(node):
+    if not node:
+        return "", []
+    parts, entities = [], []
+    offset = 0
+    for leaf in node.descendants:
+        if not isinstance(leaf, NavigableString) or isinstance(leaf, Comment):
+            continue
+        text = str(leaf)
+        size = utf16_size(text)
+        emoji = leaf.find_parent("tg-emoji")
+        if emoji and size and emoji.get("emoji-id", "").isdigit():
+            entities.append(dict(type="custom_emoji", offset=offset, length=size,
+                                 custom_emoji_id=emoji["emoji-id"]))
+        parts.append(text)
+        offset += size
+    raw = "".join(parts)
+    skipped = utf16_size(raw[:len(raw) - len(raw.lstrip())])
+    for entity in entities:
+        entity["offset"] -= skipped
+    return raw.strip(), entities
+
+
+def caption_fields(text, entities, field):
+    budget = len(text)
+    if field == "caption" and budget > 1024:
+        budget = 1023
+    end = utf16_size(text[:budget])
+    valid = [e for e in entities if 0 <= e["offset"] and e["offset"] + e["length"] <= end]
+    payload = {field: text if budget == len(text) else text[:budget] + "…"}
+    if valid:
+        payload["entities" if field == "text" else "caption_entities"] = valid
+    return payload
+
+
+def with_emoji_fallback(send, entities):
+    try:
+        return send(entities)
+    except ValueError as exc:
+        detail = str(exc).lower().replace("_", " ")
+        if not entities or not any(s in detail for s in ("emoji", "premium", "can't parse entities")):
+            raise
+        return send([])
+
+
+def is_pin_notice(node):
+    # Telegram service bubbles may include a thumbnail of the pinned post.
+    wrapper = node.find_parent(class_="tgme_widget_message_wrap") or node
+    classes = set(wrapper.get("class", [])) | set(node.get("class", []))
+    if classes.intersection({"service", "tgme_widget_message_service", "service_message"}):
+        return True
+    return wrapper.select_one(".tgme_widget_message_service, .tgme_widget_message_service_text, .tgme_widget_message_action") is not None
+
+
+def preview(session):
+    resp = session.get("https://t.me/s/GooalX", timeout=(5, 12),
+                       headers={"Cache-Control": "no-cache"})
     if resp.status_code == 429:
         wait = resp.headers.get("Retry-After", "")
         time.sleep(int(wait) if wait.isdigit() else 60)
@@ -103,6 +165,14 @@ def preview():
     for node in BeautifulSoup(resp.text, "html.parser").select("[data-post]"):
         match = re.fullmatch(r"GooalX/(\d+)", node["data-post"], re.I)
         if not match:
+            continue
+        stamp = node.select_one("a.tgme_widget_message_date time[datetime]")
+        try:
+            published_at = datetime.fromisoformat(stamp["datetime"].replace("Z", "+00:00")).timestamp() if stamp else None
+        except ValueError:
+            published_at = None
+        if is_pin_notice(node):
+            posts[int(match[1])] = "", [], None, [], published_at
             continue
         parent_id = None
         for quote in node.select(".tgme_widget_message_reply"):
@@ -115,8 +185,14 @@ def preview():
         if text_node:
             for br in text_node.select("br"):
                 br.replace_with("\n")
-        caption = text_node.get_text().strip() if text_node else ""
-        posts[int(match[1])] = caption, media_items(node), parent_id
+        caption, entities = read_caption(text_node)
+        # Some preview variants render service actions as a plain sentence.
+        notice = re.sub(r"[\u064b-\u065f]", "", " ".join(caption.split()))
+        actor = r"(?:@?GooalX|عالم كرة القدم[^\n]{0,50}?|قناة كرة القدم|the channel)"
+        if re.fullmatch(rf"(?:{actor} pinned (?:a |the )?(?:photo|video|message)|(?:قام(?:ت)? )?{actor} بتثبيت (?:صورة|فيديو|رسالة)|ثبت(?:ت)? {actor} (?:صورة|فيديو|رسالة))[.!]?", notice, re.I):
+            posts[int(match[1])] = "", [], None, [], published_at
+            continue
+        posts[int(match[1])] = caption, media_items(node), parent_id, entities, published_at
     if not posts:
         raise ValueError("Public preview has no readable posts")
     return posts
@@ -127,7 +203,10 @@ def send_media(method, target, media):
         if method == "sendMediaGroup":
             return dict(target, media=parts)
         part = parts[0]
-        return dict(target, **{part["type"]: part["media"]}, caption=part["caption"])
+        params = dict(target, **{part["type"]: part["media"]}, caption=part["caption"])
+        if "caption_entities" in part:
+            params["caption_entities"] = part["caption_entities"]
+        return params
 
     try:
         return api(method, **parameters(media))
@@ -154,6 +233,8 @@ def send_media(method, target, media):
             files[key] = (f"{key}.{ext}", stream, mime)
             parts.append(dict(part, media=f"attach://{key}"))
         params = parameters(parts)
+        if "caption_entities" in params:
+            params["caption_entities"] = json.dumps(params["caption_entities"])
         if "reply_parameters" in params:
             params["reply_parameters"] = json.dumps(params["reply_parameters"])
         if "media" in params:
@@ -166,13 +247,13 @@ def send_media(method, target, media):
         return response["result"]
 
 
-def publish(caption, items, target):
+def publish(caption, items, target, entities):
     if not items:
-        result = api("sendMessage", **target, text=caption)
+        result = api("sendMessage", **target, **caption_fields(caption, entities, "text"))
         return result["message_id"], "text"
     media = [{"type": kind, "media": url} for kind, url in items]
     # Telegram limits media captions to 1024 characters.
-    media[0]["caption"] = caption if len(caption) <= 1024 else caption[:1023] + "…"
+    media[0].update(caption_fields(caption, entities, "caption"))
     if len(media) > 1:
         result = send_media("sendMediaGroup", target, media)
         return result[0]["message_id"], "caption"
@@ -181,8 +262,7 @@ def publish(caption, items, target):
     return result["message_id"], "caption"
 
 
-def relay():
-    posts = preview()
+def relay(posts):
     copies = state.setdefault("copies", {})
     if not state.get("preview_started"):
         state.update(cursor=max(posts), preview_started=True)
@@ -191,7 +271,8 @@ def relay():
     destination = f"{target['chat_id']}/{target['message_thread_id']}"
     # Keep parent IDs after posts leave the preview, separately for each topic.
     parents = state.setdefault("reply_index", {}).setdefault(destination, {})
-    for post, (caption, items, parent_id) in sorted(posts.items()):
+    initial_cursor = state["cursor"]
+    for post, (caption, items, parent_id, entities, published_at) in sorted(posts.items(), key=lambda pair: (pair[0] <= initial_cursor, pair[0])):
         key = str(post)
         if post > state["cursor"]:
             if not caption and not items:
@@ -204,44 +285,77 @@ def relay():
                     "message_id": parents[parent_id],
                     "allow_sending_without_reply": True,
                 }
+            started = time.monotonic()
             pace_group(target["chat_id"], max(1, len(items)))
-            mid, kind = publish(caption, items, delivery)
+            mid, kind = with_emoji_fallback(lambda es: publish(caption, items, delivery, es), entities)
+            print(f"post={post} publish_seconds={time.monotonic()-started:.1f}", flush=True)
             parents[key] = mid
-            copies[key] = [state["target"]["chat_id"], mid, kind, caption]
+            copies[key] = [state["target"]["chat_id"], mid, kind, caption, entities]
             state["cursor"] = post
             save()
-        elif key in copies and copies[key][3] != caption:
-            chat, mid, kind, old = copies[key]
+        elif key in copies and (copies[key][3] != caption or (copies[key][4:] or [[]])[0] != entities):
+            chat, mid, kind = copies[key][:3]
             if kind == "text" and not caption:
                 continue
             try:
-                if kind == "text":
-                    api("editMessageText", chat_id=chat, message_id=mid,
-                        text=caption)
-                else:
-                    api("editMessageCaption", chat_id=chat, message_id=mid,
-                        caption=caption if len(caption) <= 1024 else caption[:1023] + "…")
+                method = "editMessageText" if kind == "text" else "editMessageCaption"
+                with_emoji_fallback(lambda es: api(method, chat_id=chat, message_id=mid,
+                                                   **caption_fields(caption, es, kind)), entities)
             except ValueError as exc:
                 if "message is not modified" not in str(exc):
                     print("Edit failed for", post, str(exc), flush=True)
                     continue
-            copies[key][3] = caption
+            copies[key][3:] = [caption, entities]
             save()
     for key in set(copies) - {str(post) for post in posts}:
         del copies[key]
     save()
 
 
+def collect(pages):
+    last_seen = None
+    with requests.Session() as session:
+        while True:
+            start = time.monotonic()
+            try:
+                posts = preview(session)
+                for post, (_, _, _, _, timestamp) in posts.items():
+                    if last_seen is not None and post > last_seen and timestamp:
+                        print(f"post={post} source_to_preview_seconds={time.time()-timestamp:.1f}", flush=True)
+                last_seen = max(posts)
+                pages.put(posts)
+            except (ValueError, requests.RequestException) as exc:
+                print("Preview fetch failed:", type(exc).__name__, flush=True)
+                time.sleep(4)
+            time.sleep(max(0.2, 3 - (time.monotonic() - start)))
+
+
 if __name__ == "__main__":
     username = api("getMe")["username"].lower()
     state["preview_started"] = False
+    pages = Queue(maxsize=16)
+    Thread(target=collect, args=(pages,), daemon=True).start()
+    next_commands = 0
+    pending = {}
     while True:
+        if time.monotonic() >= next_commands:
+            try:
+                bind()
+            except (ValueError, requests.RequestException) as exc:
+                print("Command poll failed:", type(exc).__name__, flush=True)
+            next_commands = time.monotonic() + 15
         try:
-            bind()
+            pending.update(pages.get(timeout=1))
+            while not pages.empty():
+                pending.update(pages.get_nowait())
+        except Empty:
+            pass
+        if not pending:
+            continue
+        try:
             if "target" in state:
-                relay()
-        except requests.RequestException:
-            print("Network error; retrying.", flush=True)
-        except ValueError as err:
-            print(str(err), flush=True)
-        time.sleep(5)
+                relay(pending)
+            pending.clear()
+        except (requests.RequestException, ValueError) as exc:
+            print("Delivery failed:", type(exc).__name__, str(exc) if isinstance(exc, ValueError) else "", flush=True)
+            time.sleep(3)
